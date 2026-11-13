@@ -1699,6 +1699,40 @@ async function upsertArb(r: { key: string; sport: string; league: string; market
 // next time), and the Goated side of a cross-book pair for a pre-match game is only fetched in the first CROSS_BUDGET_MS of a scan (later scans fill the cache).
 let scanPhases = "";
 const PRE_BUDGET_MS = Number(Bun.env.ARB_PRE_BUDGET_MS ?? 20000), CROSS_BUDGET_MS = Number(Bun.env.ARB_CROSS_BUDGET_MS ?? 15000);
+// ---- GAP LOG (research only, never trades): every so often, the price Polymarket asks for each side of a matched game next to what the sportsbook's odds say (margin removed), plus the result later, so
+// "does buying when Polymarket is cheaper than the book pays?" can be answered from real settled games. Rows with a gap of 3 points or more are written at most every 2 minutes per game and book, the rest every 10 minutes.
+const gapLast = new Map<string, number>();
+const GAP_BIG = 0.03, GAP_EVERY_BIG_MS = 120_000, GAP_EVERY_MS = 600_000;
+function logGap(j: any, bk: string, ask: number, bid: number, d: any, gOdds: Record<string, number>): void {
+  try {
+    if (!(ask > 0.01 && ask < 0.99 && bid > 0.01 && bid < 0.99 && ask >= bid)) return;
+    const oL = gOdds[j.lid], oS = gOdds[j.sid];
+    if (!(oL > 1) || !(oS > 1)) return;
+    const a = 1 / oL, b2 = 1 / oS, fairL = a / (a + b2), fairS = b2 / (a + b2);
+    const buyL = ask, buyS = 1 - bid;
+    const gapL = fairL - buyL, gapS = fairS - buyS;
+    const k = j.wm.slug + "|" + bk, now = Date.now();
+    const every = Math.max(gapL, gapS) >= GAP_BIG ? GAP_EVERY_BIG_MS : GAP_EVERY_MS;
+    if (now - (gapLast.get(k) ?? 0) < every) return;
+    gapLast.set(k, now);
+    const start = Number.isFinite(j.start) ? new Date(j.start).toISOString() : null;
+    const depL = Number(d?.askShares ?? 0) * ask, depS = Number(d?.bidShares ?? 0) * (1 - bid);
+    void sql`INSERT INTO gap_log (pm_slug, sport, league, teams, book, live, start_ts, pm_buy_long, pm_buy_short, fair_long, fair_short, odds_long, odds_short, gap_long, gap_short, depth_long, depth_short)
+             VALUES (${j.wm.slug}, ${String(j.ge?.sport?.name ?? "")}, ${String(j.ge?.league ?? "")}, ${`${j.L.description} vs ${j.S.description}`}, ${bk}, ${!!j.live}, ${start}, ${buyL}, ${buyS}, ${fairL}, ${fairS}, ${oL}, ${oS}, ${gapL}, ${gapS}, ${depL}, ${depS})`
+      .catch((e: any) => console.error("gap_log insert failed", e?.message ?? e));
+  } catch (e: any) { console.error("logGap failed", e?.message ?? e); }
+}
+async function settleGapLog() {
+  try {
+    const rows: any[] = await sql`SELECT DISTINCT pm_slug FROM gap_log WHERE settle_long IS NULL AND ts < now() - interval '3 hours' AND ts > now() - interval '5 days' LIMIT 40`;
+    for (const r of rows) {
+      const v = await pmSettlementValue(String(r.pm_slug));
+      if (v === 0 || v === 1) await sql`UPDATE gap_log SET settle_long = ${v}, settled_at = now() WHERE pm_slug = ${r.pm_slug} AND settle_long IS NULL`;
+    }
+  } catch (e: any) { console.error("gap_log settle failed", e?.message ?? e); }
+}
+setInterval(() => void settleGapLog(), 600_000);
+
 async function scan(): Promise<number> {
   const scanT0 = Date.now();
   const myCycle = cycle++;
@@ -2105,6 +2139,7 @@ async function scan(): Promise<number> {
             if (diag) console.log(`NAME-INSANE ${j.L.description} vs ${j.S.description} (${j.ge.sport.name}, ${bk}): PM ${pL?.toFixed?.(2)} vs fair ${(a / (a + b)).toFixed(2)} (skipped)`);
           }
         }
+        if (sane && gOdds && ask > 0 && bid > 0) logGap(j, bk, ask, bid, d, gOdds as Record<string, number>);
         if (sane && j.byName && j.tots?.length && gm.totals.size) {
           const tt0 = Date.now();
           try { await evalTotals(j, gm.totals); } catch (e: any) { console.error("totals failed", j.wm?.slug, e?.message ?? e); }
@@ -2201,6 +2236,7 @@ async function scan(): Promise<number> {
   const preJobs = jobs.filter((j: any) => !j.live).sort((x: any, y: any) => (lastChecked.get(jk(x)) ?? 0) - (lastChecked.get(jk(y)) ?? 0));   // most overdue first
   await pool(preJobs, 4, async (j: any) => { if (Date.now() - preStart > PRE_BUDGET_MS) return; await runJob(j); });
   const tPhaseC = Date.now();
+  try { await sql`UPDATE arb_status SET last_scan = now() WHERE id = 1`; } catch {}   // a second heartbeat when the scan ends, so the gap between heartbeats stays well under the page's 45 s limit
   scanPhases = `matching+cross ${((tPhaseA - scanT0) / 1000).toFixed(0)}s, name-matched games (tennis/esports/TT) ${((tNamesDone - tPhaseA) / 1000).toFixed(0)}s, live jobs ${((tPhaseB - tPhaseA) / 1000).toFixed(0)}s, pre-match jobs ${((tPhaseC - tPhaseB) / 1000).toFixed(0)}s (live ${live.length}, pre ${preJobs.length}), goated gap ${Math.round(gtGap)}ms`;
   if (diag) console.log(`Matched games by sport: ${JSON.stringify(matchedPer)} (live ${live.length}, pre due ${pre.length}, ${fullSweep ? "full sweep" : "live-only"}) | by name: ${nmMatched} matched, ${nmUnmatched} unmatched | bet105 ${feedEvs.bet105.length} games/${feedN.bet105} matched, bovada ${feedEvs.bovada.length} games/${feedN.bovada} matched, gemini ${feedEvs.gemini.length} games/${feedN.gemini} matched | esports maps: ${pmMapGames.length} PM/${mapMatchedN} matched vs bovada | cross-book games: ${crossN} | blocked: ${blockedN} | fill-check drops: ${lqSkip} | over-cap drops (>${FEED_MAX_PCT}%): ${capSkip} | mem ${Math.round(process.memoryUsage().rss / 1048576)}MB`);
   await sql`UPDATE arb_opps SET active = false WHERE active AND last_seen < now() - interval '3 minutes'`;
