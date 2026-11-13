@@ -2716,6 +2716,219 @@ button{margin-top:12px;width:100%;padding:12px;border:0;border-radius:999px;back
 <input name="key" type="password" placeholder="Passcode" autocomplete="current-password"/><button>Enter</button></form></body></html>`;
 
 const arbBuy = makeArbBuy({ sql, trade, tradeQuote, pmDecimal, wholePair, sizeStakes, depthGuard, ntfy, trackerAdd, legs: arbGoatedLegs, bvdLegs: arbBovadaLegs });
+// ===================================================================================================================================================================
+// NBA STATS SCREEN (research only: it flags and logs, it never trades). Reads nba.com's team and player stats, works out how many three-pointers each player should make tonight
+// against tonight's opponent, and compares that with Polymarket's price for "<player> N+ three-pointers made". Every flag is saved to nba_opps and settled from Polymarket's own
+// result, so the screen can be judged on real outcomes before any money follows it. nba.com's stats service is unofficial and often refuses cloud servers: every request is
+// written to nba_probe_log (status code, time), so a refusal shows up there instead of silently doing nothing.
+// ===================================================================================================================================================================
+const NBA_ON = (Bun.env.NBA_SCREEN ?? "1") === "1";
+const NBA_EVERY_MS = 20 * 60_000;
+const NBA_LOG_EDGE = Number(Bun.env.NBA_LOG_EDGE ?? 0.03);      // flags at or above this gap (model minus price minus fee) are saved
+const NBA_ALERT_EDGE = Number(Bun.env.NBA_ALERT_EDGE ?? 0.10);  // flags at or above this also go to the phone (at most NBA_ALERTS_PER_DAY a day)
+const NBA_ALERTS_PER_DAY = Number(Bun.env.NBA_ALERTS_PER_DAY ?? 6);
+const NBA_BBO_PER_SCAN = Number(Bun.env.NBA_BBO_PER_SCAN ?? 80);
+const NBA_FEE = 0.05;           // Polymarket US sports taker fee: 5% x price x (1 - price)
+const LG_3P = 0.365;            // league-average three-point percentage the shooting estimate is pulled toward
+const nbaHeaders: Record<string, string> = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+  Accept: "application/json, text/plain, */*", "Accept-Language": "en-US,en;q=0.9", Referer: "https://www.nba.com/", Origin: "https://www.nba.com",
+  "x-nba-stats-origin": "stats", "x-nba-stats-token": "true", Connection: "keep-alive",
+};
+function nbaSeason(d = new Date()): string { const y = d.getUTCMonth() >= 9 ? d.getUTCFullYear() : d.getUTCFullYear() - 1; return `${y}-${String((y + 1) % 100).padStart(2, "0")}`; }
+function nbaStatsUrl(endpoint: string, extra: Record<string, string>): string {
+  const q: Record<string, string> = { LeagueID: "00", Season: nbaSeason(), SeasonType: "Regular Season", PerMode: "PerGame", PlusMinus: "N", PaceAdjust: "N", Rank: "N", Month: "0", OpponentTeamID: "0", Period: "0", PORound: "0",
+    TeamID: "0", TwoWay: "0", LastNGames: "0", DateFrom: "", DateTo: "", Conference: "", Division: "", GameScope: "", GameSegment: "", Location: "", Outcome: "", PlayerExperience: "", PlayerPosition: "",
+    SeasonSegment: "", ShotClockRange: "", StarterBench: "", VsConference: "", VsDivision: "", ...extra };
+  return `https://stats.nba.com/stats/${endpoint}?` + Object.entries(q).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+}
+async function nbaLogProbe(endpoint: string, ok: boolean, status: number, ms: number, detail: string) {
+  console.log(`NBA-PROBE ${endpoint}: ${ok ? "ok" : "FAILED"} status ${status} in ${ms} ms (${detail})`);
+  try { await sql`INSERT INTO nba_probe_log (endpoint, ok, status, ms, detail) VALUES (${endpoint}, ${ok}, ${status}, ${ms}, ${detail.slice(0, 300)})`; } catch (e: any) { console.error("nba_probe_log insert failed", e?.message ?? e); }
+}
+async function nbaGet(url: string, label: string): Promise<any | null> {
+  const t0 = Date.now();
+  try {
+    const r = await fetch(url, { headers: nbaHeaders, signal: AbortSignal.timeout(20000) });
+    const text = await r.text();
+    if (!r.ok) { await nbaLogProbe(label, false, r.status, Date.now() - t0, text.slice(0, 160).replace(/\s+/g, " ")); return null; }
+    const j = JSON.parse(text);
+    await nbaLogProbe(label, true, r.status, Date.now() - t0, `${text.length} bytes`);
+    return j;
+  } catch (e: any) { await nbaLogProbe(label, false, 0, Date.now() - t0, String(e?.message ?? e)); return null; }
+}
+// rows of a stats.nba.com result set as objects
+function nbaRows(j: any): Record<string, any>[] {
+  const rs = j?.resultSets?.[0] ?? j?.resultSet;
+  if (!rs?.headers) return [];
+  const h: string[] = rs.headers;
+  return (rs.rowSet ?? []).map((r: any[]) => Object.fromEntries(h.map((k, i) => [k, r[i]])));
+}
+// P(X >= k) for a Poisson count with mean lam (the made threes: attempts thinned by the shooting percentage are Poisson too)
+function poissonAtLeast(k: number, lam: number): number {
+  if (k <= 0) return 1;
+  if (!(lam > 0)) return 0;
+  let term = Math.exp(-lam), cdf = term;
+  for (let i = 1; i < k; i++) { term *= lam / i; cdf += term; }
+  return Math.max(0, Math.min(1, 1 - cdf));
+}
+type NbaShooter = { szA: number; szM: number; szGP: number; l5A: number; l5M: number; l5GP: number; min: number };
+// Expected made threes tonight. Attempts: two parts season, one part last five. Shooting: season and (half-weighted) last five pooled and pulled toward the league average with 20 attempts of prior, so a hot week
+// counts but does not take over. Opponent: how many threes it allows against the league average, taken at half strength (that number is noisy over 10-20 games).
+function nbaModel(p: NbaShooter, oppAllowed: number, lgAllowed: number) {
+  const useL5 = p.l5GP >= 3;
+  const lamA = useL5 ? (2 * p.szA + p.l5A) / 3 : p.szA;
+  const made = p.szM * p.szGP + (useL5 ? 0.5 * p.l5M * p.l5GP : 0);
+  const att = p.szA * p.szGP + (useL5 ? 0.5 * p.l5A * p.l5GP : 0);
+  const p3 = (made + 20 * LG_3P) / (att + 20);
+  const f = lgAllowed > 0 && oppAllowed > 0 ? oppAllowed / lgAllowed : 1;
+  const fAdj = 1 + 0.5 * (f - 1);
+  return { lamA, p3, f, fAdj, lamM: lamA * p3 * fAdj };
+}
+// which listed player a market's text is about: the longest name whose words all appear in the text
+function nbaMatchPlayer(text: string, roster: { name: string }[]): { name: string } | null {
+  const hay = new Set(nameToks(text));
+  let best: { name: string } | null = null, bestLen = 0;
+  for (const r of roster) {
+    const tk = nameToks(r.name);
+    if (tk.length >= 2 && tk.every((w) => hay.has(w)) && tk.length > bestLen) { best = r; bestLen = tk.length; }
+  }
+  return best;
+}
+const nbaThreesMarket = (text: string) => /three/.test(text) && /pointer/.test(text) && /made/.test(text);
+function nbaThr(text: string): number | null { const m = /(?:^|[^0-9.])(\d+)\+/.exec(text); return m ? Number(m[1]) : null; }
+// the flag for one player and threshold, or null when it is not worth logging
+function nbaFlag(modelP: number, yesPrice: number): { fee: number; edge: number } | null {
+  const fee = NBA_FEE * yesPrice * (1 - yesPrice);
+  const edge = modelP - (yesPrice + fee);
+  return edge >= NBA_LOG_EDGE ? { fee, edge } : null;
+}
+let nbaStats: { at: number; players: any[]; oppAllowed: Map<number, { v: number; rank: number }>; lgAllowed: number } | null = null;
+async function nbaLoadStats(): Promise<typeof nbaStats> {
+  if (nbaStats && Date.now() - nbaStats.at < 3 * 3600_000) return nbaStats;
+  const [t10, tSeason, p5, pSeason] = [
+    await nbaGet(nbaStatsUrl("leaguedashteamstats", { MeasureType: "Opponent", LastNGames: "10" }), "team opponent stats, last 10"),
+    await nbaGet(nbaStatsUrl("leaguedashteamstats", { MeasureType: "Opponent" }), "team opponent stats, season"),
+    await nbaGet(nbaStatsUrl("leaguedashplayerstats", { MeasureType: "Base", LastNGames: "5" }), "player stats, last 5"),
+    await nbaGet(nbaStatsUrl("leaguedashplayerstats", { MeasureType: "Base" }), "player stats, season"),
+  ];
+  if (!tSeason || !pSeason) return nbaStats;      // keep the previous numbers if the refresh failed
+  const rt10 = new Map(nbaRows(t10).map((r) => [Number(r.TEAM_ID), r]));
+  const allowed = new Map<number, { v: number; rank: number }>();
+  const raw = nbaRows(tSeason).map((r) => {
+    const a = rt10.get(Number(r.TEAM_ID));
+    return { id: Number(r.TEAM_ID), v: a ? 0.5 * Number(r.OPP_FG3M) + 0.5 * Number(a.OPP_FG3M) : Number(r.OPP_FG3M) };
+  }).filter((r) => Number.isFinite(r.v));
+  const sorted = [...raw].sort((a, b) => b.v - a.v);
+  sorted.forEach((r, i) => allowed.set(r.id, { v: r.v, rank: i + 1 }));
+  const lg = raw.length ? raw.reduce((s, r) => s + r.v, 0) / raw.length : 0;
+  const l5 = new Map(nbaRows(p5).map((r) => [Number(r.PLAYER_ID), r]));
+  const players = nbaRows(pSeason).map((r) => {
+    const a = l5.get(Number(r.PLAYER_ID));
+    return { id: Number(r.PLAYER_ID), name: String(r.PLAYER_NAME), teamId: Number(r.TEAM_ID), team: String(r.TEAM_ABBREVIATION ?? ""),
+             shooter: { szA: Number(r.FG3A), szM: Number(r.FG3M), szGP: Number(r.GP), l5A: Number(a?.FG3A ?? 0), l5M: Number(a?.FG3M ?? 0), l5GP: Number(a?.GP ?? 0), min: Number(r.MIN) } as NbaShooter };
+  }).filter((p) => p.shooter.szGP >= 5 && p.shooter.szA >= 2.5 && p.shooter.min >= 18);
+  nbaStats = { at: Date.now(), players, oppAllowed: allowed, lgAllowed: lg };
+  console.log(`NBA-STATS loaded: ${players.length} shooters, ${allowed.size} teams, league average ${lg.toFixed(1)} threes allowed a game`);
+  return nbaStats;
+}
+const nbaAlerted = new Map<string, number>();
+const nbaLoggedAt = new Map<string, number>();
+let nbaAlertDay = "", nbaAlertCount = 0;
+async function nbaScan() {
+  try {
+    const sb = await nbaGet("https://cdn.nba.com/static/json/liveData/scoreboard/todaysScoreboard_00.json", "scoreboard");
+    const games: any[] = sb?.scoreboard?.games ?? [];
+    if (!games.length) return;
+    const st = await nbaLoadStats();
+    if (!st) return;
+    let bboLeft = NBA_BBO_PER_SCAN, flagged = 0, looked = 0;
+    for (const gm of games) {
+      const tip = Date.parse(gm.gameTimeUTC);
+      if (gm.gameStatus !== 1 || !Number.isFinite(tip) || tip - Date.now() > 9 * 3600_000 || tip < Date.now()) continue;   // not started, tipping off within 9 hours
+      const home = gm.homeTeam, away = gm.awayTeam;
+      const names = (t: any) => [String(t.teamName ?? "").toLowerCase(), String(t.teamCity ?? "").toLowerCase()].filter(Boolean);
+      const sideHas = (pmName: string, t: any) => names(t).some((n) => String(pmName).toLowerCase().includes(n));
+      let pmGame: any = null;
+      for (const arr of [pmGames, pmNameGames]) for (const g of arr ?? []) {
+        const slug = String(g?.wm?.slug ?? ""), n = pmSideNames(g);
+        if (!n || !/(^|-)nba-/.test(slug)) continue;
+        if ((sideHas(n[0], home) && sideHas(n[1], away)) || (sideHas(n[0], away) && sideHas(n[1], home))) pmGame = g;
+      }
+      if (!pmGame) continue;
+      const gameSlug = String(pmGame.wm.slug).replace(/^aec-/, "");
+      const r: any = await (pm as any).events.retrieveBySlug(gameSlug);
+      const markets: any[] = (r?.event ?? r)?.markets ?? [];
+      const roster = st.players.filter((p) => p.teamId === Number(home.teamId) || p.teamId === Number(away.teamId));
+      const cand: any[] = [];
+      for (const m of markets) {
+        const text = (String(m.question ?? "") + " " + String(m.description ?? "") + " " + String(m.slug ?? "")).toLowerCase();
+        if (!nbaThreesMarket(text)) continue;
+        const thr = nbaThr(text);
+        const pl = nbaMatchPlayer(text, roster) as any;
+        if (!thr || !pl) continue;
+        const opp = pl.teamId === Number(home.teamId) ? away : home;
+        const oa = st.oppAllowed.get(Number(opp.teamId));
+        const mod = nbaModel(pl.shooter, oa?.v ?? st.lgAllowed, st.lgAllowed);
+        const p = poissonAtLeast(thr, mod.lamM);
+        if (p < 0.15 || p > 0.985) continue;
+        cand.push({ m, thr, pl, opp, oa, mod, p });
+      }
+      cand.sort((a, b) => b.p - a.p);
+      for (const c of cand) {
+        looked++;
+        if (bboLeft <= 0) break;
+        bboLeft--;
+        let bb: any;
+        try { bb = await (pm as any).markets.bbo(String(c.m.slug)); } catch { continue; }
+        const d = bb?.marketData;
+        const ask = Number(d?.bestAsk?.value), bid = Number(d?.bestBid?.value);
+        if (!(ask > 0 && ask < 1 && bid > 0 && bid <= ask)) continue;
+        const sides: any[] = c.m.marketSides ?? [];
+        const yes = sides.find((x: any) => /^yes$/i.test(String(x?.description ?? "")));
+        const yesIsLong = yes ? yes.long !== false : true;
+        const yesPrice = yesIsLong ? ask : 1 - bid;
+        const depth = (yesIsLong ? Number(d?.askShares ?? 0) : Number(d?.bidShares ?? 0)) * yesPrice;
+        const fl = nbaFlag(c.p, yesPrice);
+        if (!fl) continue;
+        const key = `${c.m.slug}`;
+        if (Date.now() - (nbaLoggedAt.get(key) ?? 0) < 30 * 60_000) continue;
+        nbaLoggedAt.set(key, Date.now());
+        flagged++;
+        const inputs = { lamM: +c.mod.lamM.toFixed(3), p3: +c.mod.p3.toFixed(3), lamA: +c.mod.lamA.toFixed(2), oppF: +c.mod.f.toFixed(3), oppAllowed: c.oa ? +c.oa.v.toFixed(2) : null, oppRank: c.oa?.rank ?? null,
+          lgAllowed: +st.lgAllowed.toFixed(2), last5: { a: c.pl.shooter.l5A, m: c.pl.shooter.l5M, gp: c.pl.shooter.l5GP }, season: { a: c.pl.shooter.szA, m: c.pl.shooter.szM, gp: c.pl.shooter.szGP }, min: c.pl.shooter.min };
+        const teamTri = c.pl.team, oppName = String(c.opp.teamName);
+        await sql`INSERT INTO nba_opps (game_slug, pm_slug, yes_is_long, tip_ts, away, home, team, opp, player, stat, thr, model_p, yes_price, fee, edge, depth_usd, inputs)
+                  VALUES (${gameSlug}, ${String(c.m.slug)}, ${yesIsLong}, ${new Date(Date.parse(gm.gameTimeUTC)).toISOString()}, ${String(away.teamName)}, ${String(home.teamName)}, ${teamTri}, ${oppName}, ${c.pl.name}, '3PM', ${c.thr},
+                          ${c.p}, ${yesPrice}, ${fl.fee}, ${fl.edge}, ${depth}, ${JSON.stringify(inputs)}::jsonb)`;
+        const day = new Date().toISOString().slice(0, 10);
+        if (nbaAlertDay !== day) { nbaAlertDay = day; nbaAlertCount = 0; }
+        if (fl.edge >= NBA_ALERT_EDGE && nbaAlertCount < NBA_ALERTS_PER_DAY && !nbaAlerted.has(key)) {
+          nbaAlerted.set(key, Date.now()); nbaAlertCount++;
+          const rankTxt = c.oa ? `${oppName} allow ${c.oa.v.toFixed(1)} threes a game (rank ${c.oa.rank} of 30, most allowed = 1)` : `${oppName}`;
+          void ntfy(`NBA 3PT: ${c.pl.name} ${c.thr}+ threes`,
+            `${c.pl.name} (${teamTri}) vs ${oppName}: model ${(c.p * 100).toFixed(0)}% vs Polymarket ${(yesPrice * 100).toFixed(0)}c, gap ${(fl.edge * 100).toFixed(0)} points. Last 5: ${c.pl.shooter.l5M.toFixed(1)} made on ${c.pl.shooter.l5A.toFixed(1)} tries. ${rankTxt}. $${depth.toFixed(0)} available. Research flag, not a bet.`, "default", null);
+        }
+      }
+    }
+    if (flagged || looked) console.log(`NBA-SCAN: looked at ${looked} three-pointer props, flagged ${flagged}`);
+  } catch (e: any) { console.error("nbaScan failed", e?.message ?? e); }
+}
+async function settleNbaOpps() {
+  try {
+    const rows: any[] = await sql`SELECT DISTINCT pm_slug, yes_is_long FROM nba_opps WHERE settled_at IS NULL AND ts < now() - interval '4 hours' AND ts > now() - interval '5 days' LIMIT 40`;
+    for (const r of rows) {
+      const v = await pmSettlementValue(String(r.pm_slug));
+      if (v === 0 || v === 1) await sql`UPDATE nba_opps SET won = ${r.yes_is_long ? v === 1 : v === 0}, settled_at = now() WHERE pm_slug = ${r.pm_slug} AND settled_at IS NULL`;
+    }
+  } catch (e: any) { console.error("nba_opps settle failed", e?.message ?? e); }
+}
+if (NBA_ON) {
+  setTimeout(() => void nbaScan(), 90_000);
+  setInterval(() => void nbaScan(), NBA_EVERY_MS);
+  setInterval(() => void settleNbaOpps(), 600_000);
+}
+
 Bun.serve({
   port: Number(Bun.env.PORT ?? 3000),
   async fetch(req) {
