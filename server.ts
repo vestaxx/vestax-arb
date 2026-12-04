@@ -3,6 +3,7 @@
 import { SQL } from "bun";
 import { PolymarketUS } from "polymarket-us";
 import { makeArbBuy } from "./arbbuy";
+import { makeHighValue } from "./highvalue";
 const arbGoatedLegs = new Map<string, any>();
 const arbBovadaLegs = new Map<string, any>();
 
@@ -2716,6 +2717,10 @@ button{margin-top:12px;width:100%;padding:12px;border:0;border-radius:999px;back
 <input name="key" type="password" placeholder="Passcode" autocomplete="current-password"/><button>Enter</button></form></body></html>`;
 
 const arbBuy = makeArbBuy({ sql, trade, tradeQuote, pmDecimal, wholePair, sizeStakes, depthGuard, ntfy, trackerAdd, legs: arbGoatedLegs, bvdLegs: arbBovadaLegs });
+// HIGH VALUE props: Polymarket props priced 10%+ below the sportsbook's fair price (see highvalue.ts). Page: /hv. Buying stays off unless HV_BUY_ON=1.
+const hv = makeHighValue({ sql, pm, gt, getGames: () => [...(pmGames ?? []), ...(pmNameGames ?? [])], pmSideNames, matchName: matchNameCached, nameToks, ntfy, pageUrl: PAGE_URL,
+  fee: (p: number) => FEE * p * (1 - p), tradeOn: () => TRADE_ON && !!trader, placeBuy, pmSettlementValue });
+hv.start();
 // ===================================================================================================================================================================
 // NBA STATS SCREEN (research only: it flags and logs, it never trades). Reads nba.com's team and player stats, works out how many three-pointers each player should make tonight
 // against tonight's opponent, and compares that with Polymarket's price for "<player> N+ three-pointers made". Every flag is saved to nba_opps and settled from Polymarket's own
@@ -2935,7 +2940,7 @@ Bun.serve({
     const url = new URL(req.url);
     const isPost = req.method === "POST";
     if (req.method !== "GET" && req.method !== "HEAD" && !isPost) return new Response("Method not allowed", { status: 405 });
-    if (isPost && !url.pathname.startsWith("/api/tracker") && url.pathname !== "/api/trade" && url.pathname !== "/api/scan" && url.pathname !== "/api/b105" && url.pathname !== "/api/dexsport-debug" && url.pathname !== "/api/breaker/reset" && url.pathname !== "/api/score-log") return new Response("Method not allowed", { status: 405 });
+    if (isPost && !url.pathname.startsWith("/api/tracker") && url.pathname !== "/api/trade" && url.pathname !== "/api/scan" && url.pathname !== "/api/b105" && url.pathname !== "/api/dexsport-debug" && url.pathname !== "/api/breaker/reset" && url.pathname !== "/api/score-log" && url.pathname !== "/api/hv/buy") return new Response("Method not allowed", { status: 405 });
     const sec = { "x-content-type-options": "nosniff", "x-frame-options": "DENY", "referrer-policy": "no-referrer", "x-robots-tag": "noindex, nofollow" };
     if (isPost && url.pathname === "/api/b105") {
       if (!B105_TOKEN || req.headers.get("x-b105-token") !== B105_TOKEN) return Response.json({ error: "locked" }, { status: 401, headers: sec });
@@ -2980,6 +2985,7 @@ Bun.serve({
         else if (url.pathname === "/api/tracker/arb-buy") out = await arbBuy(body);
         else if (url.pathname === "/api/tracker/auto") out = await (arbBuy as any).autoSet(body);
         else if (url.pathname === "/api/scan") out = await scanShots(body);
+        else if (url.pathname === "/api/hv/buy") out = await hv.buy(body);
         else return Response.json({ error: "not found" }, { status: 404, headers: sec });
         return Response.json(out, { headers: { "cache-control": "no-store", ...sec } });
       } catch (e: any) {
@@ -3004,6 +3010,8 @@ Bun.serve({
     }
     if (url.pathname === "/auto") return new Response((arbBuy as any).autoPage, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...sec } });
     if (url.pathname === "/api/auto") return Response.json(await (arbBuy as any).autoStatus(), { headers: { "cache-control": "no-store", ...sec } });
+    if (url.pathname === "/hv") return new Response(hv.page, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...sec } });
+    if (url.pathname === "/api/hv") return Response.json(hv.list(), { headers: { "cache-control": "no-store", ...sec } });
     if (url.pathname !== "/") return new Response("Not found", { status: 404, headers: sec });
     const html = await getPage();
     if (!html) return new Response("The page is not available right now. Refresh in a moment.", { status: 503, headers: { "content-type": "text/plain; charset=utf-8", ...sec } });
